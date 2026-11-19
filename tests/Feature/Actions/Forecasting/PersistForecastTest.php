@@ -42,10 +42,11 @@ test('persists finalized Holt Winters output against its product and quarter', f
     expect($forecast->method)->toBe('additive_holt_winters');
     expect($forecast->predicted_demand)->toBe('30.00');
     expect($forecast->forecast_quarter)->toBe('2026-10/2026-12');
+    expect($forecast->training_end_exclusive)->toBe('2026-10-01');
     expect($forecast->generated_at->toDateTimeString())->toBe('2027-01-15 12:00:00');
     expect($forecast->product->is($product))->toBeTrue();
     expect($product->forecasts()->sole()->is($forecast))->toBeTrue();
-    expect(array_keys($forecast->getAttributes()))->toEqualCanonicalizing(['id', 'product_id', 'method', 'predicted_demand', 'forecast_quarter', 'generated_at']);
+    expect(array_keys($forecast->getAttributes()))->toEqualCanonicalizing(['id', 'product_id', 'method', 'predicted_demand', 'forecast_quarter', 'training_end_exclusive', 'generated_at']);
     expect($result)->toBe($original);
     $this->assertDatabaseCount('forecasts', 1);
 });
@@ -194,14 +195,14 @@ test('rejects malformed output without changing a saved forecast', function (str
     'source gap before target' => ['source_period.end_exclusive', '2026-09-01'],
     'source overlaps target' => ['source_period.end_exclusive', '2026-11-01'],
     'missing source end' => ['source_period.end_exclusive', null],
-    'target not quarter aligned' => ['target_period.start', '2026-11-01'],
+    'monthly results start before selected period' => ['target_period.start', '2026-11-01'],
     'target date unaligned' => ['target_period.start', '2026-10-02'],
     'target end year mismatch' => ['target_period.end_exclusive', '2028-01-01'],
     'target end reversed' => ['target_period.end_exclusive', '2026-07-01'],
     'target end wrong type' => ['target_period.end_exclusive', 2027],
     'missing target end' => ['target_period.end_exclusive', null],
-    'two month horizon' => ['target_period.end_exclusive', '2026-12-01'],
-    'four month horizon' => ['target_period.end_exclusive', '2027-02-01'],
+    'extra monthly result' => ['target_period.end_exclusive', '2026-12-01'],
+    'missing monthly result' => ['target_period.end_exclusive', '2027-02-01'],
     'partial final month' => ['target_period.end_exclusive', '2026-12-31'],
     'missing months' => ['monthly_forecasts', null], 'empty months' => ['monthly_forecasts', []],
     'malformed month' => ['monthly_forecasts.0', null],
@@ -373,7 +374,7 @@ test('product deletion preserves existing forecasts', function () {
 
 test('database rejects noncanonical values when updating an existing forecast', function (array $attributes) {
     $forecast = Forecast::factory()->create();
-    $original = $forecast->getAttributes();
+    $original = $forecast->refresh()->getAttributes();
 
     expect(fn () => DB::table('forecasts')->where('id', $forecast->id)->update($attributes))->toThrow(QueryException::class);
 

@@ -7,7 +7,11 @@ test('rolling month origins preserve the same Holt Winters numerical calculation
     $prepared = MonthlyForecastFixtures::preparation(range(1, 36), $start);
     $result = (new CalculateAdditiveHoltWinters)->execute($prepared);
     expect($result['forecast_quantity'])->toBe('114.00');
+    expect($result['parameters'])->toBe(['alpha' => '0.1', 'beta' => '0.0', 'gamma' => '0.0']);
+    expect($result['fitting_sse'])->toBe('0.000000000000');
     expect(array_column($result['monthly_forecasts'], 'raw_quantity'))->toBe(['37.000000000000', '38.000000000000', '39.000000000000']);
+    expect(array_column($result['monthly_forecasts'], 'usable_quantity'))->toBe(['37.000000000000', '38.000000000000', '39.000000000000']);
+    expect(array_column($result['monthly_forecasts'], 'was_clamped'))->toBe([false, false, false]);
     expect(array_column($result['monthly_forecasts'], 'start'))->toBe($targets);
 })->with([
     'November' => ['2023-11-01', ['2026-11-01', '2026-12-01', '2027-01-01']],
@@ -36,6 +40,21 @@ test('forecasts independently known stable growth decline seasonal and zero seri
     'all zero' => [array_fill(0, 36, 0), ['0.000000000000', '0.000000000000', '0.000000000000'], '0.00'],
     'annual profile' => [array_merge(...array_fill(0, 3, [18, 14, 12, 8, 10, 12, 16, 20, 24, 28, 26, 22])), ['18.000000000000', '14.000000000000', '12.000000000000'], '44.00'],
     'mixed zero' => [array_merge(...array_fill(0, 3, [18, 0, 20, 0, 10, 0, 12, 0, 14, 0, 16, 0])), ['18.000000000000', '0.000000000000', '20.000000000000'], '38.00'],
+]);
+
+test('a later one-month selection uses its annual seasonal position and clamps a negative projection', function (array $quantities, string $raw, string $total, bool $clamped) {
+    $prepared = MonthlyForecastFixtures::preparation($quantities);
+    $prepared['target_period'] = ['start' => '2027-09-01', 'end_exclusive' => '2027-10-01'];
+
+    $result = (new CalculateAdditiveHoltWinters)->execute($prepared);
+
+    expect($result['monthly_forecasts'])->toHaveCount(1);
+    expect($result['monthly_forecasts'][0]['raw_quantity'])->toBe($raw);
+    expect($result['monthly_forecasts'][0]['was_clamped'])->toBe($clamped);
+    expect($result['forecast_quantity'])->toBe($total);
+})->with([
+    'annual seasonal profile' => [array_merge(...array_fill(0, 3, [18, 14, 12, 8, 10, 12, 16, 20, 24, 28, 26, 22])), '22.000000000000', '22.00', false],
+    'decline' => [range(39, 4), '-8.000000000000', '0.00', true],
 ]);
 
 test('preserves all nonready preparation outcomes without attempting fitting', function (string $status) {
@@ -74,7 +93,7 @@ test('rejects malformed ready preparations instead of repairing input', function
     'wrong timezone' => ['timezone', 'Invalid/Timezone'], 'empty timezone' => ['timezone', ''],
     'source gap' => ['source_period.start', '2023-11-01'], 'unaligned start' => ['source_period.start', '2023-10-02'],
     'invalid calendar date' => ['source_period.start', '2023-02-30'], 'year zero' => ['source_period.start', '0000-10-01'],
-    'target mismatch' => ['target_period.start', '2026-11-01'], 'wrong horizon' => ['target_period.end_exclusive', '2027-02-01'],
+    'target overlaps history' => ['target_period.start', '2026-09-01'], 'over twelve months' => ['target_period.end_exclusive', '2027-11-01'],
     'wrong end year' => ['target_period.end_exclusive', '2028-01-01'], 'reversed end' => ['target_period.end_exclusive', '2026-07-01'],
     'missing history' => ['history', null], 'wrong product' => ['history.product_id', 9], 'wrong history timezone' => ['history.timezone', 'Asia/Shanghai'],
     'wrong end' => ['history.end_exclusive', '2026-09-01'], 'empty months' => ['history.months', []], 'short months' => ['history.months', array_fill(0, 35, [])],

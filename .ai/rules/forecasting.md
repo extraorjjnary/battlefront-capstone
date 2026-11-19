@@ -16,3 +16,7 @@ The implemented contract is in CAPSTONE_CONTEXT Section 9 and completed EXT-40/4
 ## Holt-Winters fitting gamma ties and paired evaluation
 
 EXT-43 consumes ProductForecastPreparationService::prepareMonthly output without querying, rebuilding buckets, checking runtime time, or changing EXT-42 readiness. Fitting months 25..36 cannot reuse their updated seasons within that same cycle: all gamma candidates have identical SSE, so ascending lexicographic ties select gamma=0.0; retain the approved full 900-candidate grid. Evaluate four consecutive held-out quarters with independent preceding 36-month fits, paired exclusions for all methods, trusted target actual coverage, and finalized quarterly MAE. The retained four-quarter moving average is used only through an in-memory evaluation adapter; synthetic results do not establish client accuracy.
+
+## Keep the rolling forecast window separate from training
+
+The administrator forecast defaults to the current month plus two in app.timezone and accepts any inclusive range within the current month plus eleven. This replaces older production statements that fix generation to three months. Fit the preceding 36 completed months, project through the selected end, and sum only the selected leads before rounding once. Preserve the adjacent three-month calendar-quarter evaluation. New monthly rows keep the existing period key and record the training cutoff so saved review uses the actual source window.

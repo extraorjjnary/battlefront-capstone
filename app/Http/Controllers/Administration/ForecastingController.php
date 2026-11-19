@@ -21,7 +21,7 @@ class ForecastingController extends Controller
     public function store(GenerateForecastRequest $request, ForecastingService $forecasting): RedirectResponse
     {
         $product = Product::query()->findOrFail($request->integer('product_id'));
-        $result = $forecasting->generate($product);
+        $result = $forecasting->generate($product, $request->referenceMonth(), $request->targetPeriod());
 
         Inertia::flash('forecast_result', $result);
 

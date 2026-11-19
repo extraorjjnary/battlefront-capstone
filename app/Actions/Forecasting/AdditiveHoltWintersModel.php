@@ -113,15 +113,19 @@ class AdditiveHoltWintersModel
     }
 
     /**
-     * Positions 0..2 retain s25..s27 after fitting. Never advance with forecasts.
+     * Positions 0..11 retain s25..s36 after fitting. Never advance with forecasts.
      *
      * @param  State  $state
      * @return list<Projection>
      */
-    public function forecast(array $state): array
+    public function forecast(array $state, int $monthsAhead = MonthlyForecastInput::DEFAULT_MONTHS): array
     {
+        if ($monthsAhead < 1 || $monthsAhead > MonthlyForecastInput::MAX_MONTHS) {
+            throw new InvalidArgumentException('Holt-Winters supports one to twelve projection months.');
+        }
+
         $months = [];
-        for ($horizon = 1; $horizon <= 3; $horizon++) {
+        for ($horizon = 1; $horizon <= $monthsAhead; $horizon++) {
             $raw = bcadd(bcadd($state['level'], bcmul((string) $horizon, $state['trend'], self::SCALE), self::SCALE), $state['seasonal'][$horizon - 1], self::SCALE);
             $clamped = bccomp($raw, '0', self::SCALE) < 0;
             $months[] = ['raw_quantity' => $raw, 'usable_quantity' => $clamped ? '0.000000000000' : $raw, 'was_clamped' => $clamped];

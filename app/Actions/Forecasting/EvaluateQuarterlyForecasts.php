@@ -44,9 +44,9 @@ class EvaluateQuarterlyForecasts
         $expectedStart = $first['target_period']['start'];
         foreach ($folds as $fold) {
             $prepared = $fold['preparation'];
-            $this->input->validate($prepared);
-            $targetStart = $this->input->boundary($prepared['target_period']['start'], $prepared['timezone']);
-            if ($targetStart->month % 3 !== 1) {
+            [$cutoff, $targetStart, $targetEnd] = $this->input->validate($prepared);
+            if ($targetStart->month % 3 !== 1 || MonthlyForecastInput::monthsBetween($cutoff, $targetStart) !== 0
+                || MonthlyForecastInput::monthsBetween($targetStart, $targetEnd) !== 3) {
                 throw new InvalidArgumentException('Quarterly evaluation requires calendar-quarter targets.');
             }
             if ($prepared['product_id'] !== $first['product_id'] || $prepared['product_code'] !== $first['product_code']

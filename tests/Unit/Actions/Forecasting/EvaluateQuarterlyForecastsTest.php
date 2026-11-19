@@ -9,6 +9,17 @@ test('quarterly evaluation continues to reject non calendar quarter folds', func
     expect(fn () => (new EvaluateQuarterlyForecasts)->execute($folds))->toThrow(InvalidArgumentException::class, 'calendar-quarter targets');
 });
 
+test('quarterly evaluation rejects a custom period even without target actuals', function (string $start, string $end) {
+    $folds = MonthlyForecastFixtures::folds(range(1, 48));
+    $folds[0]['preparation']['target_period'] = ['start' => $start, 'end_exclusive' => $end];
+    $folds[0]['actual_months'] = null;
+
+    expect(fn () => (new EvaluateQuarterlyForecasts)->execute($folds))->toThrow(InvalidArgumentException::class, 'calendar-quarter targets');
+})->with([
+    'longer than one quarter' => ['2025-10-01', '2026-04-01'],
+    'skips the first quarter' => ['2026-01-01', '2026-04-01'],
+]);
+
 test('evaluates four rolling linear windows against independently worked quarterly baselines', function () {
     $folds = MonthlyForecastFixtures::folds(range(1, 48));
     $original = $folds;

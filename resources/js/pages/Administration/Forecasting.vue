@@ -42,21 +42,46 @@ const props = defineProps({
     filters: { type: Object, required: true },
     readiness: { type: Object, default: null },
     timezone: { type: String, required: true },
+    forecast_window: { type: Object, required: true },
     forecasts: { type: Object, required: true },
 });
 
 const page = usePage();
 const initialResult = page.flash?.forecast_result ?? null;
 const result = ref(initialResult);
+const resultMonthCount = computed(
+    () => result.value?.monthly_forecasts?.length ?? 0,
+);
 const resultMessage = computed(() =>
     result.value?.status === 'ready'
-        ? `Estimated 3-month demand: ${formatForecastUnits(result.value.forecast_quantity)} ${forecastUnitLabel(result.value.forecast_quantity)} for ${result.value.target_label}, based on 36 completed months of recorded sales.`
+        ? `Estimated ${resultMonthCount.value}-month demand: ${formatForecastUnits(result.value.forecast_quantity)} ${forecastUnitLabel(result.value.forecast_quantity)} for ${result.value.target_label}, based on 36 completed months of recorded sales.`
         : result.value?.message,
 );
 const isCheckingHistory = ref(false);
 const form = useForm({
     product_id: props.selected_product?.id ?? null,
+    start_month:
+        initialResult?.target_period?.start.slice(0, 7) ??
+        props.forecast_window.start_month,
+    end_month:
+        initialResult?.monthly_forecasts?.at(-1)?.start.slice(0, 7) ??
+        props.forecast_window.end_month,
 });
+const endMonths = computed(() =>
+    props.forecast_window.months.filter(
+        ({ value }) => value >= form.start_month,
+    ),
+);
+
+watch(
+    () => props.forecast_window.start_month,
+    () => {
+        if (form.start_month < props.forecast_window.start_month) {
+            form.start_month = props.forecast_window.start_month;
+            form.end_month = props.forecast_window.end_month;
+        }
+    },
+);
 const { search, isSearching, cancelPendingSearch } = useDebouncedSearch({
     initialSearch: props.filters.q,
     currentSearch: () => props.filters.q,
@@ -106,6 +131,14 @@ function generate() {
     });
 }
 
+function changePeriod() {
+    if (form.end_month < form.start_month) {
+        form.end_month = form.start_month;
+    }
+    form.clearErrors('start_month', 'end_month', 'forecast');
+    result.value = null;
+}
+
 function pageRoute(options, saved = false) {
     return ForecastingController.index({
         query: {
@@ -127,9 +160,11 @@ const chartColors = useChartTheme();
 const chartData = computed(() => {
     const observations = result.value?.observations ?? [];
     const forecasts = result.value?.monthly_forecasts ?? [];
+    const gap = result.value?.skipped_month_labels ?? [];
     return {
         labels: [
             ...observations.map((item) => item.label),
+            ...gap,
             ...forecasts.map((item) => item.label),
         ],
         datasets: [
@@ -137,6 +172,7 @@ const chartData = computed(() => {
                 label: 'Historical units sold',
                 data: [
                     ...observations.map((item) => item.quantity_sold),
+                    ...gap.map(() => null),
                     ...forecasts.map(() => null),
                 ],
                 borderColor: chartColors.value.secondary,
@@ -148,10 +184,11 @@ const chartData = computed(() => {
                 label: 'Forecast',
                 data: [
                     ...observations.map((item, index) =>
-                        index === observations.length - 1
+                        gap.length === 0 && index === observations.length - 1
                             ? item.quantity_sold
                             : null,
                     ),
+                    ...gap.map(() => null),
                     ...forecasts.map((item) => Number(item.forecast_quantity)),
                 ],
                 borderColor: chartColors.value.primary,
@@ -160,6 +197,7 @@ const chartData = computed(() => {
                 pointStyle: 'rectRot',
                 pointRadius: [
                     ...observations.map(() => 0),
+                    ...gap.map(() => 0),
                     ...forecasts.map(() => 7),
                 ],
                 tension: 0,
@@ -187,7 +225,8 @@ const chartOptions = computed(() => ({
             },
             filter: (item) =>
                 item.datasetIndex === 0 ||
-                item.dataIndex >= item.chart.data.labels.length - 3,
+                item.dataIndex >=
+                    item.chart.data.labels.length - resultMonthCount.value,
         },
     },
     scales: {
@@ -219,10 +258,10 @@ const chartOptions = computed(() => ({
 
 <template>
     <div class="flex flex-1 flex-col gap-6 p-4 lg:p-6">
-        <Head title="Rolling 3-Month Demand Forecast" />
+        <Head title="Monthly Demand Forecast" />
         <PageHeader
-            title="Rolling 3-Month Demand Forecast"
-            description="Estimate demand for the current month and the following two full months."
+            title="Monthly Demand Forecast"
+            description="Estimate demand for any consecutive period within the next 12 calendar months, including the current month."
         />
 
         <div class="grid gap-6 xl:grid-cols-2">
@@ -381,7 +420,9 @@ const chartOptions = computed(() => ({
                             </dd>
                         </div>
                         <div>
-                            <dt class="text-muted-foreground">Target period</dt>
+                            <dt class="text-muted-foreground">
+                                Default forecast period
+                            </dt>
                             <dd class="mt-1 font-medium">
                                 {{ readiness.target_label }}
                             </dd>
@@ -394,10 +435,9 @@ const chartOptions = computed(() => ({
                         Sales basis: {{ readiness.sales_scope_label }}
                     </p>
                     <p class="text-muted-foreground text-xs">
-                        Additive Holt–Winters uses 36 completed months to
-                        estimate three full months, including the current month.
-                        All target-month sales are excluded from training. Dates
-                        use {{ readiness.timezone }}.
+                        Additive Holt–Winters uses the 36 completed months
+                        before the current month. Calendar months follow
+                        {{ readiness.timezone }}.
                     </p>
                 </div>
                 <form
@@ -405,6 +445,66 @@ const chartOptions = computed(() => ({
                     class="mt-5 space-y-3"
                     @submit.prevent="generate"
                 >
+                    <div class="grid gap-3 sm:grid-cols-2">
+                        <div class="space-y-1.5">
+                            <Label for="forecast-start-month"
+                                >Start month</Label
+                            >
+                            <select
+                                id="forecast-start-month"
+                                v-model="form.start_month"
+                                class="border-input bg-background focus-visible:ring-ring min-h-11 w-full min-w-0 rounded-md border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50"
+                                :disabled="form.processing"
+                                :aria-invalid="Boolean(form.errors.start_month)"
+                                :aria-describedby="
+                                    form.errors.start_month
+                                        ? 'forecast-start-error'
+                                        : undefined
+                                "
+                                @change="changePeriod"
+                            >
+                                <option
+                                    v-for="month in forecast_window.months"
+                                    :key="month.value"
+                                    :value="month.value"
+                                >
+                                    {{ month.label }}
+                                </option>
+                            </select>
+                            <InputError
+                                id="forecast-start-error"
+                                :message="form.errors.start_month"
+                            />
+                        </div>
+                        <div class="space-y-1.5">
+                            <Label for="forecast-end-month">End month</Label>
+                            <select
+                                id="forecast-end-month"
+                                v-model="form.end_month"
+                                class="border-input bg-background focus-visible:ring-ring min-h-11 w-full min-w-0 rounded-md border px-3 py-2 text-sm focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50"
+                                :disabled="form.processing"
+                                :aria-invalid="Boolean(form.errors.end_month)"
+                                :aria-describedby="
+                                    form.errors.end_month
+                                        ? 'forecast-end-error'
+                                        : undefined
+                                "
+                                @change="changePeriod"
+                            >
+                                <option
+                                    v-for="month in endMonths"
+                                    :key="month.value"
+                                    :value="month.value"
+                                >
+                                    {{ month.label }}
+                                </option>
+                            </select>
+                            <InputError
+                                id="forecast-end-error"
+                                :message="form.errors.end_month"
+                            />
+                        </div>
+                    </div>
                     <InputError :message="form.errors.product_id" />
                     <InputError :message="form.errors.forecast" />
                     <Button
@@ -464,7 +564,7 @@ const chartOptions = computed(() => ({
                     </div>
                     <div>
                         <dt class="text-muted-foreground text-xs">
-                            Estimated 3-month demand
+                            Estimated {{ resultMonthCount }}-month demand
                         </dt>
                         <dd class="mt-1 text-2xl font-semibold tabular-nums">
                             {{ formatForecastUnits(result.forecast_quantity) }}
@@ -499,6 +599,14 @@ const chartOptions = computed(() => ({
                         </dd>
                     </div>
                 </dl>
+                <p
+                    v-if="result.months_ahead > 3"
+                    class="text-muted-foreground mt-5 text-sm"
+                >
+                    The last selected month is {{ result.months_ahead }} months
+                    beyond the training window. Estimates further ahead are more
+                    uncertain.
+                </p>
                 <p class="text-muted-foreground mt-5 text-sm">
                     {{ result.guidance }}
                 </p>
@@ -523,7 +631,7 @@ const chartOptions = computed(() => ({
                     </div>
                 </dl>
                 <p class="text-muted-foreground mt-3 text-xs">
-                    Estimates are displayed to two decimal places. The 3-month
+                    Estimates are displayed to two decimal places. The period
                     total is calculated from full-precision monthly forecasts
                     before rounding, so minor decimal differences may remain.
                 </p>
@@ -532,7 +640,7 @@ const chartOptions = computed(() => ({
                         :data="chartData"
                         :options="chartOptions"
                         role="img"
-                        aria-label="Completed monthly sales and three target-period monthly demand estimates. Historical values are available in the table below."
+                        :aria-label="`Completed monthly sales and demand estimates for ${result.target_label}. Historical values are available in the table below.`"
                     />
                 </div>
                 <details class="mt-4">

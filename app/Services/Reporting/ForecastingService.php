@@ -3,6 +3,7 @@
 namespace App\Services\Reporting;
 
 use App\Actions\Forecasting\CalculateAdditiveHoltWinters;
+use App\Actions\Forecasting\MonthlyForecastInput;
 use App\Actions\Forecasting\PersistForecast;
 use App\Models\Forecast;
 use App\Models\Product;
@@ -44,6 +45,12 @@ class ForecastingService
         $asOf = CarbonImmutable::now(config('app.timezone'));
         $selected = $productId === null ? null : Product::with(['category', 'inventory'])->findOrFail($productId);
         $readiness = $selected === null ? null : $this->readinessData($this->preparation->prepareMonthly($selected, $asOf));
+        $currentMonth = $asOf->startOfMonth();
+        $months = [];
+        for ($offset = 0; $offset < MonthlyForecastInput::MAX_MONTHS; $offset++) {
+            $month = $currentMonth->addMonths($offset);
+            $months[] = ['value' => $month->format('Y-m'), 'label' => $month->format('M Y')];
+        }
 
         return [
             'products' => $this->forecastReadyProducts($search, (int) ($filters['page'] ?? 1), $asOf),
@@ -52,6 +59,11 @@ class ForecastingService
             'filters' => ['q' => $search, 'product_id' => $productId],
             'readiness' => $readiness,
             'timezone' => config('app.timezone'),
+            'forecast_window' => [
+                'months' => $months,
+                'start_month' => $months[0]['value'],
+                'end_month' => $months[MonthlyForecastInput::DEFAULT_MONTHS - 1]['value'],
+            ],
             'forecasts' => Forecast::query()->with('product.category')
                 ->when($productId !== null, fn (Builder $query) => $query->where('product_id', $productId))
                 ->orderByDesc('generated_at')->orderByDesc('id')
@@ -90,15 +102,19 @@ class ForecastingService
         ]))->withQueryString();
     }
 
-    /** @return array<string, mixed> */
-    public function generate(Product $product): array
+    /**
+     * @param  array{start: string, end_exclusive: string}|null  $target
+     * @return array<string, mixed>
+     */
+    public function generate(Product $product, ?CarbonImmutable $asOf = null, ?array $target = null): array
     {
         try {
-            $prepared = $this->preparation->prepareMonthly($product);
+            $prepared = $this->preparation->prepareMonthly($product, $asOf);
         } catch (InvalidArgumentException|QueryException $exception) {
             report($exception);
             throw ValidationException::withMessages(['forecast' => 'Sales history could not be prepared. No forecast was saved.']);
         }
+        $prepared['target_period'] = $target ?? $prepared['target_period'];
         $base = [
             ...$this->readinessData($prepared),
             'product' => $this->productData($product->loadMissing(['category', 'inventory'])),
@@ -146,13 +162,19 @@ class ForecastingService
                 'was_clamped' => $month['was_clamped'],
             ];
         }
+        $skippedMonthLabels = [];
+        $cutoff = CarbonImmutable::parse($prepared['source_period']['end_exclusive'], $prepared['timezone']);
+        $targetStart = CarbonImmutable::parse($prepared['target_period']['start'], $prepared['timezone']);
+        for ($month = $cutoff; $month->lt($targetStart); $month = $month->addMonth()) {
+            $skippedMonthLabels[] = $month->format('M Y');
+        }
         try {
             $forecast = DB::transaction(function () use ($result, $prepared, $product): Forecast {
                 $demo = app(DemonstrationProvisioning::class);
                 $hosted = $demo->enabled() && ($prepared['coverage']['source_kind'] ?? null) === 'synthetic_development';
                 if ($demo->enabled()) {
                     Product::query()->whereKey($product->id)->lockForUpdate()->firstOrFail();
-                    $period = substr($result['target_period']['start'], 0, 7).'/'.CarbonImmutable::parse($result['target_period']['end_exclusive'])->subMonth()->format('Y-m');
+                    $period = MonthlyForecastInput::periodKey($result['target_period']['start'], $result['target_period']['end_exclusive']);
                     $existing = Forecast::query()->where('product_id', $product->id)->where('method', $result['method'])->where('forecast_quarter', $period)->first();
                     if ($existing !== null && $hosted !== $demo::owns('forecast', $existing->id)) {
                         throw new InvalidArgumentException('A preserved forecast occupies this demonstration target.');
@@ -173,6 +195,7 @@ class ForecastingService
             throw ValidationException::withMessages(['forecast' => 'This forecast could not be saved. Please refresh and try again.']);
         }
         $quantity = $forecast->predicted_demand;
+        $selectedMonths = count($monthlyForecasts);
 
         return [
             ...$base,
@@ -180,10 +203,12 @@ class ForecastingService
             'method' => 'additive_holt_winters',
             'observations' => $observations,
             'monthly_forecasts' => $monthlyForecasts,
+            'skipped_month_labels' => $skippedMonthLabels,
+            'months_ahead' => $selectedMonths + count($skippedMonthLabels),
             'forecast_quantity' => $quantity,
             'generated_at' => $forecast->generated_at->toIso8601String(),
-            'message' => "Estimated 3-month demand: {$quantity} units for {$base['target_label']}, based on 36 completed months of recorded sales.",
-            'rounding_note' => 'Monthly estimates are rounded; the 3-month total is calculated before rounding.',
+            'message' => "Estimated {$selectedMonths}-month demand: {$quantity} units for {$base['target_label']}, based on 36 completed months of recorded sales.",
+            'rounding_note' => 'The period total uses full-precision monthly estimates before rounding.',
             'guidance' => 'Use this estimate alongside business judgment when planning stock. Actual demand may differ.',
         ];
     }
@@ -254,6 +279,12 @@ class ForecastingService
         $target = $rolling
             ? CarbonImmutable::parse(substr($forecast->forecast_quarter, 0, 7).'-01', config('app.timezone'))
             : CarbonImmutable::create((int) substr($forecast->forecast_quarter, 0, 4), ((int) substr($forecast->forecast_quarter, -1) - 1) * 3 + 1, 1, 0, 0, 0, config('app.timezone'));
+        $targetEnd = $rolling
+            ? CarbonImmutable::parse(substr($forecast->forecast_quarter, 8, 7).'-01', config('app.timezone'))->addMonth()
+            : $target->addQuarter();
+        $cutoff = $forecast->training_end_exclusive === null
+            ? $target
+            : CarbonImmutable::parse($forecast->training_end_exclusive, config('app.timezone'));
 
         return [
             'id' => $forecast->id,
@@ -270,9 +301,10 @@ class ForecastingService
             },
             'is_legacy' => $forecast->method !== 'additive_holt_winters',
             'forecast_quantity' => $forecast->predicted_demand,
-            'target_label' => $rolling ? $this->monthlyPeriodLabel($target->toDateString(), $target->addMonths(3)->toDateString()) : $this->quarterLabel($target),
+            'target_label' => $rolling ? $this->monthlyPeriodLabel($target->toDateString(), $targetEnd->toDateString()) : $this->quarterLabel($target),
             'source_label' => (config('catalog-demo.enabled') && DemonstrationProvisioning::owns('forecast', $forecast->id) ? 'Synthetic demonstration transactions — ' : '').match ($forecast->method) {
-                'additive_holt_winters' => $this->monthlyPeriodLabel($target->subMonths(36)->toDateString(), $target->toDateString()).' (inferred from 36-month method)',
+                'additive_holt_winters' => $this->monthlyPeriodLabel($cutoff->subMonths(36)->toDateString(), $cutoff->toDateString())
+                    .($forecast->training_end_exclusive === null ? ' (inferred from 36-month method)' : ''),
                 'moving_average' => $this->periodLabel($target->subQuarters(4)->toDateString(), $target->toDateString()).' (inferred from four-quarter method)',
                 default => 'Not retained with this saved forecast',
             },
@@ -287,7 +319,9 @@ class ForecastingService
 
     private function monthlyPeriodLabel(string $start, string $endExclusive): string
     {
-        return $this->monthLabel($start).' – '.$this->monthLabel(CarbonImmutable::parse($endExclusive, config('app.timezone'))->subMonth()->toDateString());
+        $last = CarbonImmutable::parse($endExclusive, config('app.timezone'))->subMonth()->toDateString();
+
+        return $start === $last ? $this->monthLabel($start) : $this->monthLabel($start).' – '.$this->monthLabel($last);
     }
 
     private function periodLabel(string $start, string $endExclusive): string

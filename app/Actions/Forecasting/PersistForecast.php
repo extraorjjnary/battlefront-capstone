@@ -44,8 +44,18 @@ class PersistForecast
             throw new InvalidArgumentException('Forecast demand must be a nonnegative two-decimal value within DECIMAL(12,2).');
         }
 
-        [$forecastPeriod, $targetStart] = $this->validatePeriods($result);
-        $this->validateMonthlyForecasts($result['monthly_forecasts'] ?? null, $targetStart, $demand);
+        $target = $result['target_period'] ?? null;
+        $source = $result['source_period'] ?? null;
+        $timezone = $result['timezone'] ?? null;
+        if (! is_array($target) || ! is_array($source) || ! is_string($timezone) || $timezone === '') {
+            throw new InvalidArgumentException('Complete forecast periods and timezone are required.');
+        }
+        [$cutoff, $targetStart, $targetEnd] = $this->input->validatePeriods($source, $target, $timezone);
+        if (MonthlyForecastInput::monthsBetween(CarbonImmutable::now($timezone), $cutoff) > 0) {
+            throw new InvalidArgumentException('The source period must contain only completed months.');
+        }
+        $forecastPeriod = MonthlyForecastInput::periodKey($targetStart->toDateString(), $targetEnd->toDateString());
+        $this->validateMonthlyForecasts($result['monthly_forecasts'] ?? null, $targetStart, $targetEnd, $demand);
 
         if (! Product::query()->whereKey($productId)->exists()) {
             throw new InvalidArgumentException('The forecast product does not exist.');
@@ -56,8 +66,9 @@ class PersistForecast
             'method' => $method,
             'predicted_demand' => $demand,
             'forecast_quarter' => $forecastPeriod,
+            'training_end_exclusive' => $cutoff->toDateString(),
             'generated_at' => CarbonImmutable::now(),
-        ]], ['product_id', 'method', 'forecast_quarter'], ['predicted_demand', 'generated_at']);
+        ]], ['product_id', 'method', 'forecast_quarter'], ['predicted_demand', 'training_end_exclusive', 'generated_at']);
 
         return Forecast::query()
             ->where('product_id', $productId)
@@ -66,39 +77,10 @@ class PersistForecast
             ->sole();
     }
 
-    /**
-     * @param  array<string, mixed>  $result
-     * @return array{string, CarbonImmutable}
-     */
-    private function validatePeriods(array $result): array
+    private function validateMonthlyForecasts(mixed $months, CarbonImmutable $targetStart, CarbonImmutable $targetEnd, string $demand): void
     {
-        $target = $result['target_period'] ?? null;
-        $source = $result['source_period'] ?? null;
-        $timezoneName = $result['timezone'] ?? null;
-        if (! is_array($target) || ! is_array($source) || ! is_string($timezoneName) || $timezoneName === '') {
-            throw new InvalidArgumentException('Complete forecast periods and timezone are required.');
-        }
-
-        $targetStart = $this->input->boundary($target['start'] ?? null, $timezoneName);
-        $targetEnd = $targetStart->addMonths(3);
-        if (($target['end_exclusive'] ?? null) !== $targetEnd->toDateString()
-            || $targetStart->greaterThan(CarbonImmutable::now($timezoneName)->startOfMonth())) {
-            throw new InvalidArgumentException('The target must be three complete months after completed history.');
-        }
-
-        $sourceStart = $this->input->boundary($source['start'] ?? null, $timezoneName);
-        if (($source['end_exclusive'] ?? null) !== $targetStart->toDateString()
-            || $sourceStart->addMonths(36)->toDateString() !== $targetStart->toDateString()) {
-            throw new InvalidArgumentException('The source period must span exactly 36 months ending at the target period.');
-        }
-
-        return [$targetStart->format('Y-m').'/'.$targetEnd->subMonth()->format('Y-m'), $targetStart];
-    }
-
-    private function validateMonthlyForecasts(mixed $months, CarbonImmutable $targetStart, string $demand): void
-    {
-        if (! is_array($months) || ! array_is_list($months) || count($months) !== 3) {
-            throw new InvalidArgumentException('A forecast requires exactly three ordered target months.');
+        if (! is_array($months) || ! array_is_list($months) || count($months) !== MonthlyForecastInput::monthsBetween($targetStart, $targetEnd)) {
+            throw new InvalidArgumentException('A forecast requires one estimate for each selected month.');
         }
 
         $next = $targetStart;
@@ -128,7 +110,7 @@ class PersistForecast
         }
 
         if (bcdiv(bcadd($total, '0.005', 12), '1', 2) !== $demand) {
-            throw new InvalidArgumentException('Three-month demand must equal the monthly usable sum rounded once half-up.');
+            throw new InvalidArgumentException('Forecast demand must equal the selected monthly usable sum rounded once half-up.');
         }
     }
 }

@@ -14,6 +14,7 @@ use Database\Seeders\DevelopmentHistoricalSalesSeeder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Inertia\Support\SessionKey;
 use Inertia\Testing\AssertableInertia as Assert;
 use Tests\HistoricalSalesCatalogFixtures;
 use Tests\MonthlyForecastFixtures;
@@ -100,8 +101,12 @@ test('rolling generation uses full local months and preserves matching calendar 
         ->assertInertiaFlash('forecast_result.target_label', $label)
         ->assertInertiaFlash('forecast_result.forecast_quantity', '30.00');
     $saved = Forecast::where('forecast_quarter', $key)->sole();
-    $this->post(route('administration.forecasting.store'), forecastingInput($product))
-        ->assertInertiaFlash('forecast_result.id', $saved->id);
+    $this->post(route('administration.forecasting.store'), [
+        ...forecastingInput($product),
+        'start_month' => substr($key, 0, 7), 'end_month' => substr($key, 8, 7),
+    ])->assertInertiaFlash('forecast_result.id', $saved->id)
+        ->assertInertiaFlash('forecast_result.forecast_quantity', '30.00')
+        ->assertInertiaFlash('forecast_result.monthly_forecasts.2.forecast_quantity', '10.00');
     $this->get(route('administration.forecasting.index', ['product_id' => $product->id]))
         ->assertInertia(fn (Assert $page) => $page->where('forecasts.data.0.target_label', $label));
     expect($legacy->refresh()->getAttributes())->toBe($snapshot);
@@ -110,6 +115,95 @@ test('rolling generation uses full local months and preserves matching calendar 
     'November' => ['2026-11-15 12:00:00', 'UTC', '2026-11-01', '2027-02-01', '2026-11/2027-01', 'Nov 2026 – Jan 2027'],
     'December' => ['2026-12-15 12:00:00', 'UTC', '2026-12-01', '2027-03-01', '2026-12/2027-02', 'Dec 2026 – Feb 2027'],
     'local month before UTC' => ['2026-10-31 16:00:00', 'Asia/Manila', '2026-11-01', '2027-02-01', '2026-11/2027-01', 'Nov 2026 – Jan 2027'],
+]);
+
+test('month options and defaults roll forward at the application timezone new year', function () {
+    config(['app.timezone' => 'Asia/Manila']);
+    $this->actingAs(User::factory()->administrator()->create());
+    $this->travelTo(CarbonImmutable::parse('2026-12-31 15:59:59', 'UTC'));
+    $route = route('administration.forecasting.index');
+    $this->get($route)->assertInertia(fn (Assert $page) => $page
+        ->has('forecast_window.months', 12)
+        ->where('forecast_window.start_month', '2026-12')
+        ->where('forecast_window.end_month', '2027-02')
+        ->where('forecast_window.months.11.value', '2027-11'));
+    $this->travelTo(CarbonImmutable::parse('2026-12-31 16:00:00', 'UTC'));
+    $this->get($route)->assertInertia(fn (Assert $page) => $page
+        ->has('forecast_window.months', 12)
+        ->where('forecast_window.start_month', '2027-01')
+        ->where('forecast_window.end_month', '2027-03')
+        ->where('forecast_window.months.11.value', '2027-12'));
+    $this->from($route)->post(route('administration.forecasting.store'), [
+        ...forecastingInput(Product::factory()->create()),
+        'start_month' => '2026-12', 'end_month' => '2027-02',
+    ])->assertSessionHasErrors('start_month');
+});
+
+test('custom periods use the original training window and retain only selected leads', function () {
+    $this->travelTo(CarbonImmutable::parse('2026-11-15', 'UTC'));
+    $product = Product::factory()->create();
+    forecastingCoverage($product, ['start' => '2023-11-01', 'end_exclusive' => '2026-11-01']);
+    forecastingMonthlySales($product, range(1, 36), '2023-11-01');
+    forecastingSale($product, '2026-11-10', 10000);
+    $this->actingAs(User::factory()->administrator()->create());
+
+    $store = route('administration.forecasting.store');
+    $full = $this->post($store, [...forecastingInput($product), 'start_month' => '2026-11', 'end_month' => '2027-10']);
+    $full->assertInertiaFlash('forecast_result.months_ahead', 12)
+        ->assertInertiaFlash('forecast_result.forecast_quantity', '510.00');
+    $fullMonths = session()->get(SessionKey::FLASH_DATA)['forecast_result']['monthly_forecasts'];
+    expect(array_column($fullMonths, 'forecast_quantity'))->toBe(array_map(fn (int $quantity): string => $quantity.'.00', range(37, 48)));
+
+    $this->post($store, [...forecastingInput($product), 'start_month' => '2027-02', 'end_month' => '2027-04'])
+        ->assertInertiaFlash('forecast_result.source_period', ['start' => '2023-11-01', 'end_exclusive' => '2026-11-01'])
+        ->assertInertiaFlash('forecast_result.months_ahead', 6)
+        ->assertInertiaFlash('forecast_result.skipped_month_labels', ['Nov 2026', 'Dec 2026', 'Jan 2027'])
+        ->assertInertiaFlash('forecast_result.monthly_forecasts', array_slice($fullMonths, 3, 3))
+        ->assertInertiaFlash('forecast_result.forecast_quantity', '123.00');
+    $this->post($store, [...forecastingInput($product), 'start_month' => '2027-10', 'end_month' => '2027-10'])
+        ->assertInertiaFlash('forecast_result.target_label', 'Oct 2027')
+        ->assertInertiaFlash('forecast_result.months_ahead', 12)
+        ->assertInertiaFlash('forecast_result.monthly_forecasts', array_slice($fullMonths, 11))
+        ->assertInertiaFlash('forecast_result.forecast_quantity', '48.00');
+    $original = Forecast::where('forecast_quarter', '2027-02/2027-04')->sole();
+
+    $this->travelTo(CarbonImmutable::parse('2026-12-01', 'UTC'));
+    $this->post($store, [...forecastingInput($product), 'start_month' => '2027-02', 'end_month' => '2027-04'])
+        ->assertInertiaFlash('forecast_result.status', 'history_unavailable');
+    expect($original->refresh()->training_end_exclusive)->toBe('2026-11-01');
+
+    forecastingCoverage($product, ['start' => '2023-11-01', 'end_exclusive' => '2026-12-01']);
+    $this->post($store, [...forecastingInput($product), 'start_month' => '2027-02', 'end_month' => '2027-04'])
+        ->assertInertiaFlash('forecast_result.id', $original->id)
+        ->assertInertiaFlash('forecast_result.months_ahead', 5);
+    $this->assertDatabaseCount('forecasts', 3);
+    $this->assertDatabaseHas('forecasts', ['id' => $original->id, 'training_end_exclusive' => '2026-12-01']);
+    $this->get(route('administration.forecasting.index', ['product_id' => $product->id]))
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('forecasts.data.0.target_label', 'Feb 2027 – Apr 2027')
+            ->where('forecasts.data.0.source_label', 'Dec 2023 – Nov 2026'));
+});
+
+test('invalid month pairs report field errors without replacing a saved period', function (array $period, string $field) {
+    $product = Product::factory()->create();
+    forecastingCoverage($product);
+    $forecast = Forecast::factory()->for($product)->create(['forecast_quarter' => '2026-10/2026-12']);
+    $snapshot = $forecast->refresh()->getAttributes();
+    $this->actingAs(User::factory()->administrator()->create())
+        ->post(route('administration.forecasting.store'), [...forecastingInput($product), ...$period])
+        ->assertSessionHasErrors($field)
+        ->assertInertiaFlashMissing('forecast_result');
+    expect($forecast->refresh()->getAttributes())->toBe($snapshot);
+    $this->assertDatabaseCount('forecasts', 1);
+})->with([
+    'missing start' => [['end_month' => '2026-12'], 'start_month'],
+    'missing end' => [['start_month' => '2026-10'], 'end_month'],
+    'blank pair' => [['start_month' => '', 'end_month' => null], 'start_month'],
+    'malformed' => [['start_month' => '2026-10-01', 'end_month' => '2026-12'], 'start_month'],
+    'invalid month' => [['start_month' => '2026-10', 'end_month' => '2026-13'], 'end_month'],
+    'reversed' => [['start_month' => '2026-12', 'end_month' => '2026-10'], 'end_month'],
+    'past month' => [['start_month' => '2026-09', 'end_month' => '2026-12'], 'start_month'],
+    'thirteenth month' => [['start_month' => '2026-10', 'end_month' => '2027-10'], 'end_month'],
 ]);
 
 test('month advancement requires newly verified history and retains distinct overlapping periods', function () {
@@ -504,7 +598,7 @@ test('monthly display rounding never replaces the finalized quarterly total', fu
         ->assertInertiaFlash('forecast_result.monthly_forecasts.1.forecast_quantity', '10.00')
         ->assertInertiaFlash('forecast_result.monthly_forecasts.2.forecast_quantity', '10.00')
         ->assertInertiaFlash('forecast_result.forecast_quantity', '30.01')
-        ->assertInertiaFlash('forecast_result.rounding_note', 'Monthly estimates are rounded; the 3-month total is calculated before rounding.');
+        ->assertInertiaFlash('forecast_result.rounding_note', 'The period total uses full-precision monthly estimates before rounding.');
 
     $this->assertDatabaseHas('forecasts', ['product_id' => $product->id, 'predicted_demand' => '30.01']);
 });
@@ -549,7 +643,7 @@ test('generation rejects obsolete or extra configuration controls', function (st
     forecastingCoverage($product);
     $this->actingAs(User::factory()->administrator()->create())
         ->post(route('administration.forecasting.store'), [...forecastingInput($product), $field => $value])
-        ->assertSessionHasErrors([$field => 'Select a product only. Forecast method and dates are set automatically.'])
+        ->assertSessionHasErrors([$field => 'This forecast option is set automatically.'])
         ->assertInertiaFlashMissing('forecast_result');
     $this->assertDatabaseEmpty('forecasts');
 })->with([

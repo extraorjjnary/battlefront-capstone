@@ -17,6 +17,63 @@ function forecastPeriodMigration(): Migration
     return require database_path('migrations/2026_10_29_165720_allow_rolling_three_month_forecast_periods.php');
 }
 
+function customForecastPeriodMigration(): Migration
+{
+    return require database_path('migrations/2026_11_19_062308_allow_custom_monthly_forecast_periods.php');
+}
+
+test('custom period migration preserves quarter and rolling rows and guards rollback', function () {
+    forecastMethodMigration()->up();
+    forecastPeriodMigration()->up();
+    $product = Product::factory()->create();
+    $legacy = Forecast::factory()->for($product)->create(['method' => 'moving_average']);
+    $rolling = Forecast::factory()->for($product)->create(['method' => 'additive_holt_winters', 'forecast_quarter' => '2026-11/2027-01']);
+    $original = [$legacy->refresh()->getAttributes(), $rolling->refresh()->getAttributes()];
+
+    $migration = customForecastPeriodMigration();
+    $migration->up();
+    expect([$legacy->refresh()->getAttributes(), $rolling->refresh()->getAttributes()])->toBe(
+        array_map(fn (array $attributes): array => [...$attributes, 'training_end_exclusive' => null], $original)
+    );
+    $migration->down();
+    expect([$legacy->refresh()->getAttributes(), $rolling->refresh()->getAttributes()])->toBe($original);
+    expect(fn () => $rolling->update(['forecast_quarter' => '2026-11/2027-10']))->toThrow(QueryException::class);
+
+    $migration->up();
+    $single = Forecast::factory()->for($product)->create(['method' => 'additive_holt_winters', 'forecast_quarter' => '2026-11/2026-11']);
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class, 'Cannot narrow forecast periods');
+    $single->update(['forecast_quarter' => '2026-10/2026-12']);
+    DB::table('forecasts')->where('id', $rolling->id)->update(['training_end_exclusive' => '2026-11-01']);
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class, 'discard recorded training dates');
+    $single->update(['forecast_quarter' => '2026-11/2027-10']);
+    $duplicate = $single->refresh()->getAttributes();
+    unset($duplicate['id']);
+    expect(fn () => DB::table('forecasts')->insert($duplicate))->toThrow(QueryException::class);
+});
+
+test('custom period constraints reject invalid inserts and updates', function (array $invalid) {
+    forecastMethodMigration()->up();
+    forecastPeriodMigration()->up();
+    customForecastPeriodMigration()->up();
+    $forecast = Forecast::factory()->create(['method' => 'additive_holt_winters', 'forecast_quarter' => '2026-11/2027-10']);
+    $snapshot = $forecast->refresh()->getAttributes();
+    $attributes = array_replace($snapshot, ['forecast_quarter' => '2027-11/2027-11'], $invalid);
+    unset($attributes['id']);
+    expect(fn () => DB::table('forecasts')->insert($attributes))->toThrow(QueryException::class);
+    expect(fn () => DB::table('forecasts')->where('id', $forecast->id)->update($invalid))->toThrow(QueryException::class);
+    expect($forecast->refresh()->getAttributes())->toBe($snapshot);
+})->with([
+    '13 months' => [['forecast_quarter' => '2026-11/2027-11']],
+    'reversed' => [['forecast_quarter' => '2027-01/2026-12']],
+    'bad month' => [['forecast_quarter' => '2026-11/2026-13']],
+    'year zero' => [['forecast_quarter' => '0000-11/0001-01']],
+    'malformed' => [['forecast_quarter' => '2026-11-2027-01']],
+    'trailing newline' => [['forecast_quarter' => "2026-12/2027-11\n"]],
+    'negative demand' => [['predicted_demand' => '-1.00']],
+    'method case' => [['method' => 'ADDITIVE_HOLT_WINTERS']],
+    'foreign key' => [['product_id' => 999999]],
+]);
+
 test('rolling period migration preserves all quarter rows uniqueness and guarded rollback', function () {
     forecastMethodMigration()->up();
     $product = Product::factory()->create();
@@ -54,7 +111,7 @@ test('rolling period constraints reject invalid insert and update values after t
     'month zero' => [['forecast_quarter' => '2026-00/2026-02']],
     'year zero' => [['forecast_quarter' => '0000-11/0001-01']],
     'wrong separator' => [['forecast_quarter' => '2026-11_2027-01']],
-    'trailing newline' => [['forecast_quarter' => "2026-11/2027-01\n"]],
+    'newline within the legacy column width' => [['forecast_quarter' => "2026-12/2027-0\n"]],
     'negative demand' => [['predicted_demand' => '-1.00']],
     'method case' => [['method' => 'ADDITIVE_HOLT_WINTERS']],
     'foreign key' => [['product_id' => 999999]],
@@ -78,11 +135,13 @@ beforeEach(function () {
     $original = DB::getDefaultConnection();
     config(['forecast_constraints_original_connection' => $original]);
     $connection = config("database.connections.{$original}");
-    if ($connection['driver'] === 'mysql') {
-        if (getenv('FORECAST_METHOD_TEST_DATABASE') !== 'battlefront_ext45_constraints_test') {
-            $this->markTestSkipped('MySQL migration tests require the dedicated battlefront_ext45_constraints_test database.');
+    $testDatabase = getenv('FORECAST_METHOD_TEST_DATABASE');
+    if ($connection['driver'] === 'mysql' || $testDatabase !== false) {
+        if (! is_string($testDatabase) || preg_match('/^battlefront_ext45_constraints_test(?:_[a-f0-9]{8})?$/D', $testDatabase) !== 1) {
+            $this->markTestSkipped('MySQL migration tests require a dedicated battlefront_ext45_constraints_test database.');
         }
-        $connection['database'] = 'battlefront_ext45_constraints_test';
+        $connection = config('database.connections.mysql');
+        $connection['database'] = $testDatabase;
     } else {
         $connection['database'] = ':memory:';
     }
@@ -91,7 +150,9 @@ beforeEach(function () {
     DB::setDefaultConnection('forecast_constraints');
     Schema::dropAllTables();
     foreach (glob(database_path('migrations/*.php')) as $path) {
-        if (str_ends_with($path, 'allow_additive_holt_winters_forecast_method.php') || str_ends_with($path, 'allow_rolling_three_month_forecast_periods.php')) {
+        if (str_ends_with($path, 'allow_additive_holt_winters_forecast_method.php')
+            || str_ends_with($path, 'allow_rolling_three_month_forecast_periods.php')
+            || str_ends_with($path, 'allow_custom_monthly_forecast_periods.php')) {
             continue;
         }
         $migration = require $path;

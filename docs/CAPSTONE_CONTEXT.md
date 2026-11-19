@@ -454,9 +454,9 @@ The **Product Recommendation Module**, not the chatbot, owns recommendation logi
 
 ## Monthly History Contract and Fixed Window
 
-Let T be the current calendar-quarter start in the application timezone, config('app.timezone'). Use exactly the latest **36 completed calendar months** in [T − 36 months, T), and estimate the three months of the full target quarter [T, T + 3 months). For October 5, 2026, the source is October 2023–September 2026 and the target is October–December 2026. Mid-quarter reruns use the same cutoff; observations anywhere in the target quarter are excluded. This is a full-quarter estimate, not remaining-quarter demand.
+Let T be the first day of the current month in `config('app.timezone')`. Train on the **36 completed calendar months** in [T − 36 months, T). The default target is [T, T + 3 months). Administrators can select any inclusive Start month and End month within the 12 calendar months beginning at T. A run estimates full calendar months, including the current month if selected. Training stays fixed for the entire current month. For a February–April 2027 selection generated in November 2026, use November 2023–October 2026 for training, project through April, and show and total February–April.
 
-Each observation uses a half-open first-day-midnight calendar-month interval and includes year, month, start, end_exclusive, and nonnegative integer quantity_sold. The prepared envelope identifies one product, timezone, source period, target quarter, and 36 ordered consecutive months. Quantities derive through Sale → Order → OrderItem using **Sale.sale_date** and **OrderItem.quantity**, not order creation dates. Revenue, current prices, customer identity, and inventory are not predictors.
+Each observation uses a half-open first-day-midnight calendar-month interval and includes year, month, start, end_exclusive, and nonnegative integer quantity_sold. The prepared envelope identifies one product, timezone, source period, target period, and 36 ordered consecutive months. Quantities derive through Sale → Order → OrderItem using **Sale.sale_date** and **OrderItem.quantity**, not order creation dates. Revenue, current prices, customer identity, and inventory are not predictors.
 
 The current repository application timezone is **UTC**. Follow the configured timezone consistently; this migration does not silently change global application time to Asia/Manila. Preserve tests for other configured timezones, month/quarter/year boundaries and leap months.
 
@@ -533,20 +533,20 @@ This bounded coarse search is practical and reproducible; it does not claim a gl
 
 Use the existing **BCMath** dependency with explicit **scale 12** for intermediate operations, truncation and score comparisons. Do not rely on global decimal scale, floating-point arithmetic, or intermediate two-decimal rounding.
 
-### Three Monthly Outputs and Quarterly Rounding
+### Monthly Outputs and Period Rounding
 
-For h=1,2,3:
+For lead h from 1 through the selected end month, up to 12:
 
     raw_h = l36 + h × b36 + s_(24+h)
     usable_h = max(0, raw_h)
 
 Do not feed predicted values back as fabricated observations. Retain raw/clamp diagnostics in generation-time calculation context. Clamp each month separately, so negative projections cannot cancel another month's positive demand.
 
-Sum usable_1 + usable_2 + usable_3 at internal precision; round the quarterly total **once to two decimals, half-up**. Monthly values displayed to two decimals are presentation only and never feed the total. Explain: “Monthly estimates are rounded; the quarterly total is calculated before rounding.” Displayed monthly figures may therefore differ from the displayed total by a cent.
+Keep the leads within the selected period. Sum their usable estimates at internal precision and round the period total **once to two decimals, half-up**. Monthly values displayed to two decimals are presentation only. Their sum may differ slightly from the displayed total.
 
-Fully covered all-zero history initializes level/trend/seasonality to zero and uses the first tuple (0.1, 0.0, 0.0) without a parameter search. It produces three zero outputs and quarterly 0.00; it does not bypass coverage or the 36-month minimum. Invalid/oversized finalized output saves nothing and never overwrites a previous estimate.
+Fully covered all-zero history initializes level, trend, and seasonality to zero and uses the first tuple (0.1, 0.0, 0.0) without a parameter search. It produces a zero estimate for each selected month and a period total of 0.00. Invalid or oversized output saves nothing and preserves any previous estimate.
 
-The pure successful output identifies method=additive_holt_winters, product, timezone, source/target periods, selected parameters, three ordered monthly forecasts and diagnostics, and finalized quarterly forecast_quantity. Production callers always supply the approved fixed contract.
+The pure successful output identifies method=additive_holt_winters, product, timezone, source and target periods, selected parameters, ordered monthly forecasts and diagnostics for the selected months, and the finalized period forecast_quantity.
 
 ## Synthetic Development Strategy and Evaluation
 
@@ -556,7 +556,7 @@ Historical orders reuse `demo.customer01@example.test` through `demo.customer30@
 
 Nullable, unique `orders.development_fixture_key` privately identifies V4 fixtures (`historical-sales:V4:YYYY-MM:NN`), independent of recipient names. Ordinary orders have no key; it is hidden from serialization, excluded from mass assignment and immutable once persisted. Assignment uses zero-based roster index `(7 × absoluteMonth + zeroBasedSlot) % 30`, with `absoluteMonth = 12 × (year − 1) + month − 1`, so database IDs and rolling seed-loop positions cannot change ownership. Reruns validate marked ownership, items, dates and completed commercial snapshots before creating missing orders. Sale.amount contains product subtotal only; payable totals retain the saved delivery fee. Existing price/payment/fulfillment/shipment snapshots are not recalculated from current configuration.
 
-Quarter rollover retains every earlier fixture and publishes only the current 48-month coverage window, with `synthetic_development` provenance and `development_fixture_transactions` scope. Legacy quarterly/DEVHIST40 or V1–V3 history is rejected before accounts, transactions or coverage change. Damaged/unrecognized V4 history stops without database reconciliation and invalidates development coverage. Publication failures retain prepared records without coverage; retrying does not duplicate orders. Historical cleanup, reassignment or database recreation is a separate developer-approved, development-only operation requiring ownership validation. The new schema migration performs no historical backfill and refuses rollback while fixture identities exist.
+Month rollover retains earlier fixtures and publishes only the current 48-month coverage window, with `synthetic_development` provenance and `development_fixture_transactions` scope. Legacy quarterly/DEVHIST40 or V1–V3 history is rejected before accounts, transactions or coverage change. Damaged/unrecognized V4 history stops without database reconciliation and invalidates development coverage. Publication failures retain prepared records without coverage; retrying does not duplicate orders. Historical cleanup, reassignment or database recreation is a separate developer-approved, development-only operation requiring ownership validation. The fixture identity migration performs no historical backfill and refuses rollback while fixture identities exist.
 
 `tests/LegacyQuarterlySalesFixtures.php` remains strictly test-only for known quarterly quantities, purchase-time revenue, category aggregation, boundaries, zero series, bounded queries and legacy-history rejection. Its legacy account/products intentionally describe the old format; it refuses execution outside testing or reuse of an occupied fixture identity. Its unused coverage-binding adapter has been removed. No production forecasting method or eligibility rule changes.
 
@@ -568,6 +568,8 @@ Report **quarterly mean absolute error (MAE) in units per product**, using final
 
 Synthetic data establishes implementation correctness and controlled behavior only. It does not establish accuracy for Battlefront, prove improvement over moving average, or validate claims based on seasonal social-media campaigns. Real operational accuracy requires held-out evaluation on real covered product history.
 
+The 12-month administration window is a planning limit. To measure accuracy, run an offline monthly rolling backtest alongside the calendar-quarter study. At each origin fit only the preceding 36 eligible months and use verified real sales for the next 3, 6, and 12 months where available. A single origin requires 39, 42, or 48 trusted consecutive months respectively. Compare with seasonal naïve on the same product-origin pairs. Report MAE in units by lead and for period totals, signed bias, evaluated counts, and exclusions. Retain verified zero-sales months and note known stockouts when interpreting observed sales. Longer-range estimates should show the final lead and carry no numerical confidence claim until there is representative held-out evidence.
+
 Method references: [additive Holt–Winters equations](https://otexts.com/fpp3/holt-winters.html), [short-history limitations](https://otexts.com/fpp3/long-short-ts.html), and [rolling forecast evaluation](https://otexts.com/fpp3/tscv.html). The fixed window, sparse threshold, initialization, finite grid and precision rules above are explicit project implementation policies.
 
 ## Sales Demand, Inventory, and Limitations
@@ -578,19 +580,21 @@ The module supports human inventory decisions. It does not optimize reorder quan
 
 ## Administrator Workflow and Product-Focused Persistence
 
-    Select product → Generate forecast → Review estimated quarterly demand
+    Select product → Choose start and end months → Generate forecast → Review estimated demand
 
-The server checks trusted coverage/eligibility, aggregates monthly history, selects parameters, calculates three estimates, sums the quarterly result and persists it. Administrators supply only product_id: no method, alpha/beta/gamma, history start, seasonal period, horizon, target/window input or coverage checkbox. Administrator-only authorization remains.
+The server validates the inclusive month pair against the application’s current 12-month window and checks trusted coverage and eligibility before calculating estimates. A request with only product_id uses the same three-month default as the page. The server controls the method, parameters, seasonal period, history, and coverage. Viewing and generation use the existing administration permissions.
 
-The ForecastingService/controller/requests/page retain product search, independent pagination, loading/empty/error states and Chart.js/vue-chartjs. The generation view shows product, target quarter, three monthly estimates, quarterly demand, relevant historical monthly chart/table, generated time and concise decision-support wording. Synthetic data and declared sales scope remain identified. Ready/insufficient/unavailable/unsuitable messages preserve prior saved results on failure.
+The generation view shows the exact target and training periods, selected monthly estimates, period demand, and the historical monthly chart and table. The chart leaves an empty gap for skipped months between the training data and selected forecasts. Synthetic data and declared sales scope are identified. Readiness and generation errors preserve prior saved results.
 
 EXT-84 limits the administrator product selector, search results, and pagination totals to products whose current EXT-42 preparation status is ready. Covered all-zero and eligible mixed-zero histories qualify; inactive products qualify only when forecast-ready. Insufficient, unavailable, and unsuitable histories are excluded from the selector. Eligibility is evaluated in bounded batches using shared preparation rules before eligible results are paginated. Selector filtering is a convenience: generation always prepares fresh history and rechecks readiness server-side before calculation or persistence. Stale selections and direct product links retain readiness explanations and access to saved results.
 
-Keep the Forecast entity **product-focused** and retain its columns: product_id, method, predicted_demand, forecast_quarter and generated_at. New writes use **additive_holt_winters**; predicted_demand is the finalized quarterly sum and forecast_quarter remains YYYY-Qn. Reruns replace only on (product_id, method, forecast_quarter).
+The Forecast entity is product-focused. New writes use **additive_holt_winters**, store the selected period total in `predicted_demand`, and store the inclusive `YYYY-MM/YYYY-MM` key in the existing `forecast_quarter` column. The nullable `training_end_exclusive` records the cutoff used. Reruns update the total, cutoff, and generation time on the same `(product_id, method, forecast_quarter)` record. Different periods have distinct keys.
 
-The completed forward migration extends the MySQL forecasts_method_valid check and SQLite insert/update triggers to accept additive_holt_winters alongside moving_average and linear_trend for compatibility. Application forecast writes accept only additive_holt_winters. Preserve original applied migrations, strict formats/case/year, nonnegative demand, DECIMAL(12,2) capacity, product foreign key, uniqueness and every legacy row. No new Forecast columns, snapshot tables or ERD relationship changes are approved; rollback must not delete new-method records.
+MySQL checks and SQLite insert and update triggers support legacy `YYYY-Qn` keys and ordered monthly keys spanning one to twelve months. The migration retains the legacy methods, all existing records, the product foreign key, uniqueness, and the nonnegative DECIMAL(12,2) quantity. A narrowing rollback is blocked when custom periods or recorded cutoffs exist.
 
-**Monthly breakdown is generation-time context only.** Original monthly predictions, source observations, parameters and clamp diagnostics are not saved. Saved review reads the stored quarterly total and states that the original breakdown is not retained after the generation view is lost/refreshed. Do not recreate original monthly values using corrected current history. Fixed method source dates may be explicitly inferred, but original quantities/provenance are not reconstructed. Label existing moving_average and linear_trend rows as legacy without generation controls.
+**Monthly breakdown is generation-time context only.** Saved review displays the stored period total and endpoints and uses the recorded cutoff to show the 36-month training window. Earlier rows without a cutoff identify inferred dates or unavailable source information. Existing `moving_average` and `linear_trend` rows remain labeled as legacy.
+
+The manuscript describes the three-month study workflow. Custom dates extend the administration workflow described here. The calendar-quarter study evaluation still compares adjacent three-month targets.
 
 ## Issue Ownership and Current Implementation
 

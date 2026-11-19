@@ -15,6 +15,7 @@ use Illuminate\Support\Carbon;
  * @property string $method
  * @property string $predicted_demand
  * @property string $forecast_quarter
+ * @property string|null $training_end_exclusive
  * @property Carbon $generated_at
  * @property-read Product $product
  */

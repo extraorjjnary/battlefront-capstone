@@ -15,14 +15,22 @@ use Throwable;
  */
 class MonthlyForecastInput
 {
-    /** @param MonthlyPreparation $preparation */
-    public function validate(array $preparation): void
+    public const DEFAULT_MONTHS = 3;
+
+    public const MAX_MONTHS = 12;
+
+    /**
+     * @param  MonthlyPreparation  $preparation
+     * @return array{CarbonImmutable, CarbonImmutable, CarbonImmutable}
+     */
+    public function validate(array $preparation): array
     {
-        $this->validateContext($preparation);
-        if ($preparation['status'] !== 'ready') {
-            return;
+        $periods = $this->validateContext($preparation);
+        if ($preparation['status'] === 'ready') {
+            $this->validateReadyHistory($preparation);
         }
-        $this->validateReadyHistory($preparation);
+
+        return $periods;
     }
 
     /** @param array<string, mixed> $preparation */
@@ -59,8 +67,11 @@ class MonthlyForecastInput
         }
     }
 
-    /** @param array<string, mixed> $preparation */
-    private function validateContext(array $preparation): void
+    /**
+     * @param  array<string, mixed>  $preparation
+     * @return array{CarbonImmutable, CarbonImmutable, CarbonImmutable}
+     */
+    private function validateContext(array $preparation): array
     {
         if (! in_array($preparation['status'] ?? null, ['ready', 'insufficient_history', 'history_unavailable', 'history_unsuitable'], true)
             || ! is_string($preparation['message'] ?? null)
@@ -70,15 +81,41 @@ class MonthlyForecastInput
             || ! is_array($preparation['source_period'] ?? null) || ! is_array($preparation['target_period'] ?? null)) {
             throw new InvalidArgumentException('Expected an EXT-42 monthly preparation envelope.');
         }
-        $source = $preparation['source_period'];
-        $target = $preparation['target_period'];
-        $start = $this->boundary($source['start'] ?? null, $preparation['timezone']);
-        $end = $this->boundary($source['end_exclusive'] ?? null, $preparation['timezone']);
-        if ($start->addMonths(36)->toDateString() !== $end->toDateString()
-            || ($target['start'] ?? null) !== $end->toDateString()
-            || ($target['end_exclusive'] ?? null) !== $end->addMonths(3)->toDateString()) {
-            throw new InvalidArgumentException('Prepared source must span 36 months immediately before its three-month target period.');
+
+        return $this->validatePeriods($preparation['source_period'], $preparation['target_period'], $preparation['timezone']);
+    }
+
+    /**
+     * @param  array<string, mixed>  $source
+     * @param  array<string, mixed>  $target
+     * @return array{CarbonImmutable, CarbonImmutable, CarbonImmutable}
+     */
+    public function validatePeriods(array $source, array $target, string $timezone): array
+    {
+        $sourceStart = $this->boundary($source['start'] ?? null, $timezone);
+        $cutoff = $this->boundary($source['end_exclusive'] ?? null, $timezone);
+        $targetStart = $this->boundary($target['start'] ?? null, $timezone);
+        $targetEnd = $this->boundary($target['end_exclusive'] ?? null, $timezone);
+        if (self::monthsBetween($sourceStart, $cutoff) !== 36) {
+            throw new InvalidArgumentException('The source period must span exactly 36 completed months.');
         }
+        if (self::monthsBetween($cutoff, $targetStart) < 0
+            || self::monthsBetween($targetStart, $targetEnd) < 1
+            || self::monthsBetween($cutoff, $targetEnd) > self::MAX_MONTHS) {
+            throw new InvalidArgumentException('The target must lie within the 12 months following the source period.');
+        }
+
+        return [$cutoff, $targetStart, $targetEnd];
+    }
+
+    public static function monthsBetween(CarbonImmutable $start, CarbonImmutable $end): int
+    {
+        return ($end->year - $start->year) * 12 + $end->month - $start->month;
+    }
+
+    public static function periodKey(string $start, string $endExclusive): string
+    {
+        return substr($start, 0, 7).'/'.CarbonImmutable::parse($endExclusive, 'UTC')->subMonth()->format('Y-m');
     }
 
     public function validateMonths(mixed $months, string $start, string $endExclusive, string $timezone, int $count): void

@@ -23,7 +23,7 @@ class CalculateAdditiveHoltWinters
      */
     public function execute(array $preparation): array
     {
-        $this->input->validate($preparation);
+        [$cutoff, $targetStart, $targetEnd] = $this->input->validate($preparation);
         $result = [
             'method' => 'additive_holt_winters', 'status' => $preparation['status'] === 'ready' ? 'ok' : $preparation['status'], 'message' => $preparation['message'],
             'product_id' => $preparation['product_id'], 'product_code' => $preparation['product_code'], 'timezone' => $preparation['timezone'],
@@ -35,8 +35,11 @@ class CalculateAdditiveHoltWinters
             return $result;
         }
         $fit = $this->model->fit(array_column($preparation['history']['months'], 'quantity_sold'));
-        $projections = $this->model->forecast($fit['state']);
-        $month = $this->input->boundary($preparation['target_period']['start'], $preparation['timezone']);
+        $projections = array_slice(
+            $this->model->forecast($fit['state'], MonthlyForecastInput::monthsBetween($cutoff, $targetEnd)),
+            MonthlyForecastInput::monthsBetween($cutoff, $targetStart),
+        );
+        $month = $targetStart;
         foreach ($projections as $projection) {
             $result['monthly_forecasts'][] = [
                 'year' => $month->year, 'month' => $month->month, 'start' => $month->toDateString(), 'end_exclusive' => $month->addMonth()->toDateString(),

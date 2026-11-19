@@ -13,6 +13,7 @@ use App\Repositories\Reporting\SalesHistoryCoverageRepository;
 use App\Services\DemonstrationProvisioning;
 use App\Services\Forecasting\ProductForecastPreparationService;
 use App\Services\Reporting\ForecastingService;
+use Carbon\CarbonImmutable;
 use Database\Seeders\DevelopmentHistoricalSalesSeeder;
 use Database\Seeders\DevelopmentSupplierSeeder;
 use Illuminate\Contracts\Validation\UncompromisedVerifier;
@@ -189,11 +190,15 @@ test('hosted forecasts retain provenance and refuse to overwrite unowned forecas
     expect(DemonstrationProvisioning::owns('forecast', $forecast['id']))->toBeTrue()
         ->and($forecast['is_synthetic'])->toBeTrue();
     $second = Product::query()->where('product_code', '43720093')->sole();
+    $asOf = CarbonImmutable::now(config('app.timezone'))->startOfMonth();
+    $later = $asOf->addMonths(6);
     $preserved = Forecast::factory()->for($second)->create([
-        'method' => 'additive_holt_winters', 'forecast_quarter' => now()->format('Y-m').'/'.now()->addMonths(2)->format('Y-m'),
+        'method' => 'additive_holt_winters', 'forecast_quarter' => $later->format('Y-m').'/'.$later->format('Y-m'),
     ]);
-    $before = $preserved->getAttributes();
-    expect(fn () => app(ForecastingService::class)->generate($second))
+    $before = $preserved->refresh()->getAttributes();
+    expect(fn () => app(ForecastingService::class)->generate($second, $asOf, [
+        'start' => $later->toDateString(), 'end_exclusive' => $later->addMonth()->toDateString(),
+    ]))
         ->toThrow(ValidationException::class);
     expect($preserved->fresh()->getAttributes())->toEqual($before);
 });

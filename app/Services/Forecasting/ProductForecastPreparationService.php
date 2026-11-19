@@ -2,6 +2,7 @@
 
 namespace App\Services\Forecasting;
 
+use App\Actions\Forecasting\MonthlyForecastInput;
 use App\Models\Product;
 use App\Repositories\Reporting\MonthlySalesRepository;
 use App\Repositories\Reporting\SalesHistoryCoverageRepository;
@@ -103,7 +104,7 @@ class ProductForecastPreparationService
             'timezone' => $timezone,
             'source_period' => ['start' => $sourceStart->toDateString(), 'end_exclusive' => $targetStart->toDateString()],
             'target_period' => [
-                'start' => $targetStart->toDateString(), 'end_exclusive' => $targetStart->addMonths(3)->toDateString(),
+                'start' => $targetStart->toDateString(), 'end_exclusive' => $targetStart->addMonths(MonthlyForecastInput::DEFAULT_MONTHS)->toDateString(),
             ],
             'covered_months' => null,
             'coverage' => $coverage,

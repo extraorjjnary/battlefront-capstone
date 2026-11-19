@@ -10,7 +10,7 @@ afterEach(function () {
     $this->travelBack();
 });
 
-test('generated and saved forecast views display two decimals and unit grammar without changing forecast values', function (string $quantity, string $display, string $unitLabel, array $monthlyQuantities, array $monthlyDisplays) {
+test('generated and saved forecast views display two decimals and unit grammar without changing forecast values', function (string $quantity, string $display, string $unitLabel, array $monthlyQuantities, array $monthlyDisplays, bool $laterStart = false) {
     $this->travelTo('2026-10-15 12:00:00');
     config(['app.timezone' => 'UTC', 'forecasting.operational_coverage' => []]);
     $product = Product::factory()->create();
@@ -19,16 +19,19 @@ test('generated and saved forecast views display two decimals and unit grammar w
         ->get(route('administration.forecasting.index', ['product_id' => $product->id]));
     $response->assertInertia(fn (Assert $page) => $page->where('forecasts.data.0.forecast_quantity', $quantity));
     $props = $response->inertiaProps();
+    $target = $laterStart ? 'Sep 2027' : 'Oct 2026 – Dec 2026';
+    $skipped = $laterStart ? array_column(array_slice($props['forecast_window']['months'], 0, 11), 'label') : [];
+    $months = $laterStart ? ['2027-09'] : ['2026-10', '2026-11', '2026-12'];
     $generated = [
         'status' => 'ready', 'product' => $props['selected_product'], 'forecast_quantity' => $quantity,
-        'target_label' => 'Oct 2026 – Dec 2026', 'source_label' => 'October 2023 - September 2026',
+        'target_label' => $target, 'source_label' => 'October 2023 - September 2026',
         'generated_at' => '2026-10-15T12:00:00Z', 'timezone' => 'UTC', 'is_synthetic' => false,
-        'message' => "Estimated 3-month demand: $quantity units for Oct 2026 – Dec 2026, based on 36 completed months of recorded sales.",
+        'skipped_month_labels' => $skipped, 'months_ahead' => count($months) + count($skipped),
         'guidance' => 'Use this estimate alongside business judgment.', 'sales_scope_label' => 'Captured system transactions',
         'observations' => [['start' => '2026-09-01', 'label' => 'Sep 2026', 'quantity_sold' => 7]],
         'monthly_forecasts' => array_map(fn (string $month, string $monthlyQuantity): array => [
-            'start' => "2026-$month-01", 'label' => "2026-$month", 'forecast_quantity' => $monthlyQuantity,
-        ], ['10', '11', '12'], $monthlyQuantities),
+            'start' => "$month-01", 'label' => $month, 'forecast_quantity' => $monthlyQuantity,
+        ], $months, $monthlyQuantities),
     ];
     $script = <<<'JS'
         import { readFileSync } from 'node:fs';
@@ -70,7 +73,10 @@ test('generated and saved forecast views display two decimals and unit grammar w
         });
         process.stdout.write(JSON.stringify({
             html: rendered.body,
-            monthlyData: chart.data.datasets[1].data.slice(-3),
+            monthlyData: chart.data.datasets[1].data.slice(-input.generated.monthly_forecasts.length),
+            gapLabels: chart.data.labels.slice(1, -input.generated.monthly_forecasts.length),
+            forecastGapData: chart.data.datasets[1].data.slice(1, -input.generated.monthly_forecasts.length),
+            forecastTooltipLabels: chart.data.labels.filter((_, dataIndex) => chart.options.plugins.tooltip.filter({ datasetIndex: 1, dataIndex, chart })),
             historicalData: chart.data.datasets[0].data[0],
             tooltip: chart.options.plugins.tooltip.callbacks.label({ dataset: { label: 'Forecast' }, parsed: { y: Number(input.generated.forecast_quantity) } }),
             monthlyTooltips: input.generated.monthly_forecasts.map(month => chart.options.plugins.tooltip.callbacks.label({ dataset: { label: 'Forecast' }, parsed: { y: Number(month.forecast_quantity) } })),
@@ -89,14 +95,21 @@ test('generated and saved forecast views display two decimals and unit grammar w
     $rendered = json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
     $markup = preg_replace('/<script\b[^>]*>.*?<\/script>/s', '', $rendered['html']);
     $visible = preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($markup)));
-    expect($visible)->toContain("Estimated 3-month demand: $display $unitLabel", "$display $unitLabel", 'two decimal places', 'total is calculated from full-precision monthly forecasts before rounding', 'minor decimal differences may remain');
-    expect($visible)->toContain('Rolling 3-Month Demand Forecast', 'Oct 2026 – Dec 2026');
+    $count = count($months);
+    expect($visible)->toContain("Estimated $count-month demand: $display $unitLabel", "$display $unitLabel", 'two decimal places', 'total is calculated from full-precision monthly forecasts before rounding', 'minor decimal differences may remain');
+    expect($visible)->toContain('Monthly Demand Forecast', $target, 'Start month', 'End month');
+    if ($laterStart) {
+        expect($visible)->toContain('The last selected month is 12 months beyond the training window.');
+    }
     expect($visible)->not->toContain('1.00 units');
     preg_match('/<dl[^>]*aria-label="Monthly demand estimates"[^>]*>(.*?)<\/dl>/s', $rendered['html'], $monthlySection);
     $monthlyVisible = preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($monthlySection[1])));
     expect($monthlyVisible)->toContain(...$monthlyDisplays);
     expect($rendered['html'])->toMatch('/<td[^>]*>\s*'.preg_quote($display, '/').'\s*<\/td>/');
     expect($rendered['monthlyData'])->toEqual(array_map('floatval', $monthlyQuantities));
+    expect($rendered['gapLabels'])->toBe($skipped);
+    expect($rendered['forecastGapData'])->toBe(array_fill(0, count($skipped), null));
+    expect($rendered['forecastTooltipLabels'])->toBe($months);
     expect($rendered['historicalData'])->toBe(7);
     expect($rendered['tooltip'])->toBe("Forecast: $display $unitLabel");
     expect($rendered['monthlyTooltips'])->toBe(array_map(fn (string $monthlyDisplay): string => "Forecast: $monthlyDisplay", $monthlyDisplays));
@@ -113,4 +126,5 @@ test('generated and saved forecast views display two decimals and unit grammar w
     'singular total with separately rounded months' => ['1.00', '1.00', 'unit', ['0.33', '0.33', '0.33'], ['0.33 units', '0.33 units', '0.33 units']],
     'singular monthly estimate' => ['3.01', '3.01', 'units', ['1.00', '1.01', '1.00'], ['1.00 unit', '1.01 units', '1.00 unit']],
     'monthly rounding to one' => ['1.01', '1.01', 'units', ['0.995', '0.005', '0.005'], ['1.00 unit', '0.01 units', '0.01 units']],
+    'single later month' => ['123.00', '123.00', 'units', ['123.00'], ['123.00 units'], true],
 ]);
