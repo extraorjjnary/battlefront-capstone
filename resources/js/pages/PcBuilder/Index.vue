@@ -906,7 +906,7 @@ function setFanMount(item, position) {
     <div class="bg-background text-foreground min-h-screen">
         <StorefrontHeader active-section="pc-builder" />
         <main
-            class="mx-auto max-w-7xl px-4 py-8 pb-28 sm:px-6 sm:pb-[calc(7rem+var(--mobile-support-height))] lg:px-8 lg:pb-8"
+            class="mx-auto max-w-7xl px-4 py-8 pb-28 max-sm:in-[body:has([data-customer-chat])]:pb-8 sm:px-6 sm:pb-32 lg:px-8 lg:pb-8"
         >
             <div
                 class="mb-8 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between"
@@ -1407,14 +1407,15 @@ function setFanMount(item, position) {
                 @retry="previewReplacement"
             />
             <div
-                class="border-border bg-card fixed inset-x-0 bottom-(--mobile-support-height) z-30 flex items-center justify-between gap-3 border-t p-4 lg:hidden"
+                class="border-border bg-card fixed inset-x-0 bottom-0 z-30 flex min-h-(--mobile-support-height) items-center justify-between gap-2 border-t px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] max-sm:in-[body:has([data-customer-chat])]:pe-18 sm:min-h-24 sm:max-lg:in-[body:has([data-customer-chat])]:pe-52 lg:hidden"
             >
-                <div>
+                <div class="min-w-0 wrap-anywhere">
                     <p class="text-muted-foreground text-xs">Build total</p>
                     <strong>{{ formatPrice(selectedTotal) }}</strong>
                 </div>
                 <Button
                     variant="outline"
+                    class="max-sm:px-2.5"
                     :aria-expanded="mobileSummaryOpen"
                     aria-controls="build-summary"
                     @click="toggleMobileSummary"

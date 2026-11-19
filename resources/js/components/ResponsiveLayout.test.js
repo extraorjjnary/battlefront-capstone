@@ -780,17 +780,6 @@ test(
                             ),
                             theme === 'dark',
                         );
-                        if (component === 'PcBuilder/Index' && width < 1024) {
-                            assert.equal(
-                                await browser.evaluate(`(() => {
-                                const chat = document.querySelector('[data-customer-chat] button').getBoundingClientRect();
-                                const summary = document.querySelector('[aria-controls="build-summary"]').getBoundingClientRect();
-                                return summary.bottom <= chat.top;
-                            })()`),
-                                true,
-                                'The build summary stays above support',
-                            );
-                        }
                         if (component === 'Administration/Reports/Sales') {
                             assert.equal(
                                 await browser.evaluate(
@@ -814,6 +803,91 @@ test(
                         }
                     }
                 });
+            }
+        }
+        assert.deepEqual(browser.exceptions, []);
+    },
+);
+
+test(
+    'PC Builder docks the mobile total beside support and keeps both controls reachable',
+    { skip: !baseUrl || !executable, timeout: 60000 },
+    async (t) => {
+        const browser = await openBrowser(t);
+        const graphicsCard = {
+            id: 21,
+            name: 'Biostar EXtreme Gaming GTX 1660 Super',
+            price: 21100,
+            stock_quantity: 1,
+            component_type: 'graphics_card',
+        };
+        await browser.evaluate(`localStorage.setItem('battlefront_pc_build_draft', JSON.stringify({
+            selections: [{ key: 'gpu', product_id: ${graphicsCard.id}, component_type: 'graphics_card', quantity: 1 }],
+        }))`);
+        browser.registerJson('POST', '/pc-builder/validate', {
+            status: 'unknown',
+            findings: [],
+        });
+
+        for (const [account, theme] of [
+            [false, 'light'],
+            [true, 'dark'],
+            ['owner', 'light'],
+        ]) {
+            await browser.show(
+                'PcBuilder/Index',
+                {
+                    components: { graphics_card: [graphicsCard] },
+                    ruleset_version: 1,
+                },
+                account,
+                theme,
+            );
+            for (const width of [320, 390, 640, 768, 1024]) {
+                await browser.resize(width, 550);
+                const layout = await browser.evaluate(`(async () => {
+                    const summary = document.querySelector('[aria-controls="build-summary"]');
+                    const footer = summary.parentElement;
+                    if (!footer.getClientRects().length) return null;
+                    scrollTo(0, document.documentElement.scrollHeight);
+                    await new Promise(requestAnimationFrame);
+                    const launcher = document.querySelector('[data-customer-chat] button');
+                    const bar = footer.getBoundingClientRect();
+                    const action = summary.getBoundingClientRect();
+                    const chat = launcher?.getBoundingClientRect();
+                    const total = footer.querySelector('strong');
+                    const extras = document.querySelector('[aria-controls="optional-builder-parts"]');
+                    const reachable = (control, rect) => control.contains(
+                        document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
+                    );
+                    return {
+                        bottomGap: document.documentElement.clientHeight - bar.bottom,
+                        total: total.textContent,
+                        totalFits: total.getClientRects().length === 1 && total.getBoundingClientRect().right <= action.left,
+                        summaryReachable: reachable(summary, action),
+                        chatFits: chat ? chat.left > action.right && chat.top >= bar.top && chat.bottom <= bar.bottom : null,
+                        chatReachable: chat ? reachable(launcher, chat) : null,
+                        extrasClear: extras.getBoundingClientRect().bottom < bar.top,
+                    };
+                })()`);
+                const label = `PC Builder ${account} ${width}px`;
+                if (width === 1024) {
+                    assert.equal(layout, null, label);
+                    continue;
+                }
+                assert.deepEqual(
+                    layout,
+                    {
+                        bottomGap: 0,
+                        total: '₱21,100.00',
+                        totalFits: true,
+                        summaryReachable: true,
+                        chatFits: account === 'owner' ? null : true,
+                        chatReachable: account === 'owner' ? null : true,
+                        extrasClear: true,
+                    },
+                    label,
+                );
             }
         }
         assert.deepEqual(browser.exceptions, []);
